@@ -1,0 +1,13 @@
+[package]
+name = "ptz-controller"
+version = "0.1.0"
+edition = "2024"
+license = "Unlicense"
+
+[dependencies]
+# bundled + static-link: SDL is compiled into the exe, so there is no DLL to ship
+sdl2 = { version = "0.38", features = ["bundled", "static-link"] }
+ureq = { version = "3", default-features = false }
+digest_auth = "0.3"
+base64 = "0.22"
+serde_json = "1"

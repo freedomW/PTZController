@@ -1,0 +1,6 @@
+{
+  "cameras": [
+    { "name": "Sony BRC-X1000", "protocol": "visca", "ip": "192.168.0.100" },
+    { "name": "Canon CR-N700", "protocol": "xc", "ip": "192.168.0.101", "user": "", "password": "" }
+  ]
+}
