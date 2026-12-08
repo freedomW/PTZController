@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+use crate::calibrate::DEADZONE_MAX;
+
 /// Recent messages, shown in the window (a release build has no console).
 pub static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
@@ -27,16 +29,15 @@ const TILT_MAX: i32 = 0x14;
 const ZOOM_STEPS: i32 = 8;
 const XC_PT_SPEEDS: [u32; 10] = [10, 40, 75, 150, 300, 625, 1250, 2500, 5000, 10000];
 const XC_ZOOM_MAX: i32 = 127;
-const DEADZONE: f32 = 0.15;
 const SPEEDS: [f32; 4] = [0.15, 0.35, 0.65, 1.0];
 
 /// Stick -1..1 with a dead zone, squared for fine control near centre.
-fn curve(value: f32) -> f32 {
+fn curve(value: f32, deadzone: f32) -> f32 {
     let size = value.abs().min(1.0);
-    if size < DEADZONE {
+    if size < deadzone {
         return 0.0;
     }
-    ((size - DEADZONE) / (1.0 - DEADZONE)).powi(2).copysign(value)
+    ((size - deadzone) / (1.0 - deadzone)).powi(2).copysign(value)
 }
 
 /// Velocity -1..1 to a camera speed step -top..top; any movement is at least 1.
@@ -366,6 +367,8 @@ pub struct Input {
 
 pub struct App {
     pub cameras: Vec<Box<dyn Camera>>,
+    /// Stick travel around the centre that is ignored, 0..1.
+    pub deadzone: f32,
     index: usize,
     level: usize,
     held: HashSet<&'static str>,
@@ -377,7 +380,15 @@ impl App {
     /// `cameras` must not be empty.
     pub fn new(cameras: Vec<Box<dyn Camera>>) -> Self {
         let sent = cameras[0].stopped();
-        App { cameras, index: 0, level: 2, held: HashSet::new(), sent, repeat: [false; 3] }
+        App {
+            cameras,
+            deadzone: DEADZONE_MAX,
+            index: 0,
+            level: 2,
+            held: HashSet::new(),
+            sent,
+            repeat: [false; 3],
+        }
     }
 
     /// Current speed level and the number of levels.
@@ -440,6 +451,7 @@ impl App {
 
         let speed = SPEEDS[self.level];
         let focus = (input.focus > 0.5) as i32 - (input.focus < -0.5) as i32;
+        let curve = |value| curve(value, self.deadzone);
         let (pan, tilt, zoom) = (curve(input.pan), curve(input.tilt), curve(input.zoom));
         let commands = self.camera().drive(pan * speed, tilt * speed, zoom * speed, focus);
         for (slot, command) in commands.into_iter().enumerate() {
@@ -490,7 +502,8 @@ mod tests {
 
     #[test]
     fn stick_curve() {
-        assert_eq!((curve(0.1), curve(1.0), curve(-1.0)), (0.0, 1.0, -1.0));
+        assert_eq!((curve(0.04, 0.05), curve(1.0, 0.05), curve(-1.0, 0.08)), (0.0, 1.0, -1.0));
+        assert!(curve(0.06, 0.05) > 0.0 && curve(0.06, 0.08) == 0.0);
         assert_eq!((step(0.0, 24), step(0.001, 24), step(-1.0, 24)), (0, 1, -24));
     }
 

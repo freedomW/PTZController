@@ -122,16 +122,20 @@ fn to_json(forms: &[Form], joystick: &Value) -> Result<String, String> {
 pub fn save(path: &Path, forms: &[Form], joystick: &Value) -> Result<Vec<CameraConfig>, String> {
     let text = to_json(forms, joystick)?;
     let (cameras, _) = parse(&text)?;
+    write(path, &text)?;
+    Ok(cameras)
+}
+
+pub fn write(path: &Path, text: &str) -> Result<(), String> {
     let write = || -> std::io::Result<()> {
         if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
             std::fs::create_dir_all(folder)?;
         }
         let temporary = path.with_extension("tmp"); // a crash mid-write keeps the old file
-        std::fs::write(&temporary, &text)?;
+        std::fs::write(&temporary, text)?;
         std::fs::rename(&temporary, path)
     };
-    write().map_err(|error| format!("could not save: {error}"))?;
-    Ok(cameras)
+    write().map_err(|error| format!("could not save: {error}"))
 }
 
 #[cfg(test)]

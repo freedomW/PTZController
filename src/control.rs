@@ -11,11 +11,15 @@ use sdl2::event::Event;
 use sdl2::joystick::{HatState, Joystick};
 use serde_json::Value;
 
+use crate::calibrate::{self, Settings};
 use crate::config::CameraConfig;
 use crate::ptz::{App, Camera, Input, PORT, Visca, Xc, log};
 
 pub enum Message {
     Apply(Vec<CameraConfig>),
+    Sticks(Settings),
+    /// While true the cameras are held still.
+    Calibrating(bool),
     Quit,
 }
 
@@ -24,6 +28,13 @@ pub struct Status {
     pub controller: Option<String>,
     pub camera: Option<String>,
     pub level: (usize, usize),
+    /// Pan, tilt, zoom as the controller reports them, and after calibration.
+    pub raw: [f32; 3],
+    pub axes: [f32; 3],
+    /// Counts readings, so the window can tell a new one from a repeat.
+    pub reading: u64,
+    /// Waiting for the sticks to be released after calibrating.
+    pub waiting: bool,
 }
 
 // For controllers SDL does not recognise; override with "joystick" in config.json.
@@ -149,6 +160,7 @@ pub fn run(
     messages: Receiver<Message>,
     status: Arc<Mutex<Status>>,
     mapping: Value,
+    mut sticks: Settings,
 ) -> Result<(), String> {
     let socket = UdpSocket::bind(("0.0.0.0", PORT))
         .or_else(|_| {
@@ -167,17 +179,24 @@ pub fn run(
 
     let mut session: Option<Session> = None;
     let mut pad: Option<Pad> = None;
-    let mut pad_name = None;
-    loop {
-        match messages.try_recv() {
-            Ok(Message::Apply(configs)) => {
-                if let Some(old) = session.take() {
-                    old.end();
+    let mut pad_name: Option<String> = None;
+    let (mut calibrating, mut waiting) = (false, false);
+    let mut reading = 0;
+    'running: loop {
+        // all of them: a dragged slider sends faster than this loop turns
+        loop {
+            match messages.try_recv() {
+                Ok(Message::Apply(configs)) => {
+                    if let Some(old) = session.take() {
+                        old.end();
+                    }
+                    session = Some(Session::new(&socket, &configs));
                 }
-                session = Some(Session::new(&socket, &configs));
+                Ok(Message::Sticks(new)) => sticks = new,
+                Ok(Message::Calibrating(on)) => calibrating = on,
+                Ok(Message::Quit) | Err(TryRecvError::Disconnected) => break 'running,
+                Err(TryRecvError::Empty) => break,
             }
-            Ok(Message::Quit) | Err(TryRecvError::Disconnected) => break,
-            Err(TryRecvError::Empty) => {}
         }
         for event in events.poll_iter() {
             if let Event::JoyButtonDown { button_idx, .. } = event
@@ -207,15 +226,39 @@ pub fn run(
                         Pad::Raw(joystick) => format!("{} (generic mapping)", joystick.name()),
                     };
                     log(format!("Using {name}"));
+                    if !sticks.controllers.contains_key(&name) {
+                        log("This controller is not calibrated yet");
+                    }
                     pad_name = Some(name);
                     pad = Some(found);
                 }
                 Err(error) => log(format!("Cannot open controller: {error}")),
             }
         }
-        let input = pad.as_ref().map_or_else(Input::default, |pad| pad.read(&mapping));
-        let mut now = Status { controller: pad_name.clone(), ..Status::default() };
+        let mut input = pad.as_ref().map_or_else(Input::default, |pad| pad.read(&mapping));
+        let raw = [input.pan, input.tilt, input.zoom];
+        if let Some(calibration) = pad_name.as_ref().and_then(|name| sticks.controllers.get(name)) {
+            calibrate::apply(calibration, &mut input);
+        }
+        reading += 1;
+        let mut now = Status {
+            controller: pad_name.clone(),
+            raw,
+            axes: [input.pan, input.tilt, input.zoom],
+            reading,
+            ..Status::default()
+        };
+        // Sticks at full travel during calibration must not move a camera, nor just after it.
+        let released = now.axes.iter().all(|axis| axis.abs() < sticks.deadzone)
+            && input.focus.abs() <= 0.5
+            && input.buttons.is_empty();
+        waiting = calibrating || (waiting && !released);
+        if waiting {
+            input = Input::default();
+        }
+        now.waiting = waiting && !calibrating;
         if let Some(session) = &mut session {
+            session.app.deadzone = sticks.deadzone;
             session.app.tick(&input);
             drain_replies(&socket, &session.visca, &mut session.seen);
             now.camera = Some(session.app.camera().name().to_string());

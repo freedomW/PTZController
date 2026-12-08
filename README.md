@@ -14,6 +14,14 @@ Settings are saved in `%APPDATA%\PTZController\config.json` (the password is pla
 a control-only account if you can). The window must stay open or minimized; closing it stops
 the camera and quits.
 
+## Calibration and dead zone
+
+**Calibrate sticks** in the window measures where each stick rests and how far it travels:
+let go of both sticks, click **Next**, circle both sticks to the edges, click **Save**. Cameras
+are held still meanwhile. The dead zone is then set between 5 and 8 %, and you can change it
+with the slider. Calibration is stored per controller in
+`%APPDATA%\PTZController\controller.json`.
+
 ## Another PC
 
 Copy `ptz-controller.exe` (from `target/release`) and run it. SDL is built in; the PC may need
