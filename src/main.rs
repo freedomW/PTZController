@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use calibrate::{AXES, DEADZONE_MAX, DEADZONE_MIN, Settings, Wizard};
 use config::Form;
-use control::{Message, Status};
+use control::{BUTTONS, Message, Status};
 use ptz::{LOG, log};
 
 struct Window {
@@ -33,6 +33,7 @@ struct Window {
     /// The calibration in progress and the controller it is for.
     wizard: Option<(String, Wizard)>,
     last_reading: u64,
+    testing: bool,
 }
 
 impl Window {
@@ -96,7 +97,12 @@ impl Window {
 
     fn end_calibration(&mut self) {
         self.wizard = None;
-        let _ = self.controller.send(Message::Calibrating(false));
+        let _ = self.controller.send(Message::Hold(false));
+    }
+
+    fn set_testing(&mut self, on: bool) {
+        self.testing = on;
+        let _ = self.controller.send(Message::Hold(on));
     }
 
     fn stick_panel(&mut self, ui: &mut egui::Ui, status: &Status) {
@@ -111,8 +117,11 @@ impl Window {
                 self.last_reading = status.reading;
                 wizard.sample(status.raw);
             }
-            self.calibration_steps(ui);
+            self.calibration_steps(ui, status);
             return;
+        }
+        if self.testing && status.controller.is_none() {
+            self.set_testing(false);
         }
 
         let mut percent = self.sticks.deadzone * 100.0;
@@ -132,12 +141,13 @@ impl Window {
         }
         ui.horizontal(|ui| {
             let connected = status.controller.is_some();
-            if ui.add_enabled(connected, egui::Button::new("Calibrate sticks")).clicked() {
+            let calibrate = egui::Button::new("Calibrate sticks");
+            if ui.add_enabled(connected && !self.testing, calibrate).clicked() {
                 let name = status.controller.clone().unwrap_or_default();
                 self.wizard = Some((name, Wizard::new()));
                 self.last_reading = status.reading;
                 self.sticks_notice.clear();
-                let _ = self.controller.send(Message::Calibrating(true));
+                let _ = self.controller.send(Message::Hold(true));
             }
             if let Some(name) = &status.controller {
                 if self.sticks.controllers.contains_key(name) {
@@ -155,16 +165,53 @@ impl Window {
             ui.label(&self.sticks_notice);
         });
         if status.controller.is_some() {
-            let [pan, tilt, zoom] = status.axes.map(|axis| axis * 100.0);
-            ui.monospace(format!("Pan {pan:+4.0} %   Tilt {tilt:+4.0} %   Zoom {zoom:+4.0} %"));
+            let [pan, tilt, zoom] = status.axes;
+            let monitor = &status.monitor;
+            ui.horizontal(|ui| {
+                let dead = self.sticks.deadzone;
+                let left = egui::vec2(pan, tilt);
+                stick(ui, "Left: pan / tilt", left, Some(dead), None);
+                let right = egui::vec2(monitor.right_x, zoom);
+                stick(ui, "Right: zoom (up / down)", right, Some(dead), None);
+                triggers(ui, monitor.triggers);
+            });
+            ui.horizontal(|ui| {
+                let label = if self.testing { "Stop testing" } else { "Test buttons" };
+                if ui.button(label).clicked() {
+                    self.set_testing(!self.testing);
+                }
+                if self.testing {
+                    ui.label("Cameras are held: press anything, nothing is sent.");
+                }
+            });
+            if self.testing {
+                button_test(ui, &status.monitor);
+            }
         }
         if status.waiting {
             ui.label("Release the sticks and buttons to resume control");
         }
     }
 
-    fn calibration_steps(&mut self, ui: &mut egui::Ui) {
+    fn calibration_steps(&mut self, ui: &mut egui::Ui, status: &Status) {
         let Some((name, wizard)) = &mut self.wizard else { return };
+        // uncalibrated readings, with the area reached so far during step 2
+        let [pan, tilt, zoom] = status.raw;
+        let right_x = status.monitor.right_x;
+        let reached = match wizard {
+            Wizard::Range { low, high, .. } => Some((*low, *high)),
+            Wizard::Rest { .. } => None,
+        };
+        ui.horizontal(|ui| {
+            let area = |x: [f32; 2], y: [f32; 2]| {
+                egui::Rect::from_x_y_ranges(x[0]..=x[1], y[0]..=y[1])
+            };
+            let left = reached.map(|(low, high)| area([low[0], high[0]], [low[1], high[1]]));
+            stick(ui, "Left stick", egui::vec2(pan, tilt), None, left);
+            // only up/down is measured: a narrow bar so it can be seen
+            let right = reached.map(|(low, high)| area([-0.08, 0.08], [low[2], high[2]]));
+            stick(ui, "Right stick", egui::vec2(right_x, zoom), None, right);
+        });
         let outcome = wizard.result();
         let (mut cancel, mut finish) = (false, false);
         match wizard {
@@ -224,31 +271,8 @@ impl Window {
                 }
             });
         });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.cameras(ui);
-            ui.horizontal(|ui| {
-                if ui.button("Add camera").clicked() {
-                    self.forms.push(Form {
-                        name: format!("Camera {}", self.forms.len() + 1),
-                        ..Form::default()
-                    });
-                }
-                if ui.button("Save and apply").clicked() {
-                    self.save();
-                }
-                ui.label(&self.notice);
-            });
-            ui.small(format!("Settings file: {}", self.path.display()));
-            ui.separator();
-            self.stick_panel(ui, &status);
-            ui.separator();
-            egui::CollapsingHeader::new("Controller buttons").show(ui, |ui| {
-                ui.label(
-                    "Left stick: pan/tilt. Right stick: zoom. LT/RT: focus. Start: autofocus.\n\
-                     LB/RB: previous/next camera. D-pad up/down: speed. Left stick click: home.\n\
-                     A B X Y: recall preset 1-4. Hold Back with A B X Y: save preset.",
-                );
-            });
+        // before the central panel, which takes whatever is left
+        egui::TopBottomPanel::bottom("log").resizable(true).default_height(110.0).show(ctx, |ui| {
             ui.strong("Log");
             egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
                 for line in LOG.lock().unwrap().iter() {
@@ -256,14 +280,112 @@ impl Window {
                 }
             });
         });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                self.cameras(ui);
+                ui.horizontal(|ui| {
+                    if ui.button("Add camera").clicked() {
+                        self.forms.push(Form {
+                            name: format!("Camera {}", self.forms.len() + 1),
+                            ..Form::default()
+                        });
+                    }
+                    if ui.button("Save and apply").clicked() {
+                        self.save();
+                    }
+                    ui.label(&self.notice);
+                });
+                ui.small(format!("Settings file: {}", self.path.display()));
+                ui.separator();
+                self.stick_panel(ui, &status);
+                ui.separator();
+                egui::CollapsingHeader::new("Controller buttons").show(ui, |ui| {
+                    ui.label(
+                        "Left stick: pan/tilt. Right stick: zoom. LT/RT: focus. Start: autofocus.
+                         LB/RB: previous/next camera. D-pad up/down: speed. Left stick click: home.
+                         A B X Y: recall preset 1-4. Hold Back with A B X Y: save preset.",
+                    );
+                });
+            });
+        });
     }
+}
+
+/// A thumbstick: x to the right, y up, both -1..1. `reached` is in the same units.
+fn stick(
+    ui: &mut egui::Ui,
+    label: &str,
+    position: egui::Vec2,
+    deadzone: Option<f32>,
+    reached: Option<egui::Rect>,
+) {
+    const RADIUS: f32 = 45.0;
+    ui.vertical(|ui| {
+        // wide enough for the corners a square-gated stick can reach
+        let (area, painter) = ui.allocate_painter(egui::vec2(170.0, 130.0), egui::Sense::hover());
+        let center = area.rect.center();
+        let at = |x: f32, y: f32| center + egui::vec2(x, -y) * RADIUS;
+        let line = ui.visuals().widgets.noninteractive.fg_stroke;
+        let accent = ui.visuals().selection.stroke.color;
+        painter.circle_stroke(center, RADIUS, line);
+        painter.line_segment([at(-1.0, 0.0), at(1.0, 0.0)], (0.5, line.color));
+        painter.line_segment([at(0.0, -1.0), at(0.0, 1.0)], (0.5, line.color));
+        if let Some(dead) = deadzone {
+            let zone = egui::Rect::from_two_pos(at(-dead, -dead), at(dead, dead));
+            painter.rect_stroke(zone, 0.0, line, egui::StrokeKind::Outside);
+        }
+        if let Some(area) = reached {
+            let swept = egui::Rect::from_two_pos(
+                at(area.min.x, area.min.y),
+                at(area.max.x, area.max.y),
+            );
+            painter.rect_stroke(swept, 0.0, (2.0, accent), egui::StrokeKind::Inside);
+        }
+        painter.circle_filled(at(position.x, position.y), 5.0, accent);
+        // + 0.0 turns -0 into 0
+        let (x, y) = ((position.x * 100.0).round() + 0.0, (position.y * 100.0).round() + 0.0);
+        ui.small(format!("{label}   {x:+.0} %, {y:+.0} %"));
+    });
+}
+
+fn triggers(ui: &mut egui::Ui, [left, right]: [f32; 2]) {
+    ui.vertical(|ui| {
+        ui.add_space(40.0);
+        for (value, label) in [(left, "LT: focus near"), (right, "RT: focus far")] {
+            ui.add(egui::ProgressBar::new(value.clamp(0.0, 1.0)).desired_width(150.0).text(label));
+        }
+    });
+}
+
+/// Every button, lit while held.
+fn button_test(ui: &mut egui::Ui, monitor: &control::Monitor) {
+    if monitor.generic {
+        let held = monitor.held.join(", ");
+        ui.strong(if held.is_empty() { "Press a button".into() } else { held });
+        return;
+    }
+    egui::Grid::new("buttons").show(ui, |ui| {
+        for (index, (name, _, action)) in BUTTONS.iter().enumerate() {
+            let held = monitor.held.iter().any(|held| held == name);
+            let mut chip = egui::Frame::group(ui.style());
+            let mut text = egui::RichText::new(format!("{name}: {action}"));
+            if held {
+                chip = chip.fill(ui.visuals().selection.bg_fill);
+                text = text.strong().color(ui.visuals().strong_text_color());
+            }
+            chip.show(ui, |ui| ui.label(text));
+            if index % 4 == 3 {
+                ui.end_row();
+            }
+        }
+    });
 }
 
 impl eframe::App for Window {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.draw(ctx);
         // live stick readings need quicker redraws than the log
-        let milliseconds = if self.wizard.is_some() { 30 } else { 100 };
+        let milliseconds = if self.wizard.is_some() || self.testing { 30 } else { 100 };
         ctx.request_repaint_after(Duration::from_millis(milliseconds));
     }
 }
@@ -311,6 +433,7 @@ fn main() {
         sticks_notice: String::new(),
         wizard: None,
         last_reading: 0,
+        testing: false,
     };
     if usable {
         let _ = sender.send(Message::Apply(cameras)); // never drive the example addresses
@@ -322,7 +445,7 @@ fn main() {
     });
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 560.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 640.0]),
         ..Default::default()
     };
     let shown = eframe::run_native("PTZ Controller", options, Box::new(|_| Ok(Box::new(window))));

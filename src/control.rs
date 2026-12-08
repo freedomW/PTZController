@@ -18,8 +18,8 @@ use crate::ptz::{App, Camera, Input, PORT, Visca, Xc, log};
 pub enum Message {
     Apply(Vec<CameraConfig>),
     Sticks(Settings),
-    /// While true the cameras are held still.
-    Calibrating(bool),
+    /// While true (calibrating or testing buttons) the cameras are held still.
+    Hold(bool),
     Quit,
 }
 
@@ -33,8 +33,9 @@ pub struct Status {
     pub axes: [f32; 3],
     /// Counts readings, so the window can tell a new one from a repeat.
     pub reading: u64,
-    /// Waiting for the sticks to be released after calibrating.
+    /// Waiting for the sticks to be released after calibrating or testing.
     pub waiting: bool,
+    pub monitor: Monitor,
 }
 
 // For controllers SDL does not recognise; override with "joystick" in config.json.
@@ -43,6 +44,37 @@ const RAW_BUTTONS: [(&str, u32); 9] = [
     ("a", 0), ("b", 1), ("x", 2), ("y", 3), ("prev", 4),
     ("next", 5), ("save", 6), ("af", 7), ("home", 8),
 ];
+
+/// Every button of the Xbox layout: name, SDL code, what it does here.
+pub const BUTTONS: [(&str, Button, &str); 15] = [
+    ("A", Button::A, "preset 1"),
+    ("B", Button::B, "preset 2"),
+    ("X", Button::X, "preset 3"),
+    ("Y", Button::Y, "preset 4"),
+    ("LB", Button::LeftShoulder, "previous camera"),
+    ("RB", Button::RightShoulder, "next camera"),
+    ("Back", Button::Back, "hold to save preset"),
+    ("Start", Button::Start, "autofocus"),
+    ("D-pad up", Button::DPadUp, "faster"),
+    ("D-pad down", Button::DPadDown, "slower"),
+    ("D-pad left", Button::DPadLeft, "not used"),
+    ("D-pad right", Button::DPadRight, "not used"),
+    ("Left stick click", Button::LeftStick, "home"),
+    ("Right stick click", Button::RightStick, "not used"),
+    ("Guide", Button::Guide, "not used"),
+];
+
+/// What the window shows beyond the values that drive the cameras.
+#[derive(Default, Clone)]
+pub struct Monitor {
+    pub right_x: f32,
+    /// Left and right trigger, 0..1.
+    pub triggers: [f32; 2],
+    /// Names of every button held, used or not.
+    pub held: Vec<String>,
+    /// A controller SDL does not recognise: buttons have numbers only.
+    pub generic: bool,
+}
 
 enum Pad {
     Standard(GameController),
@@ -54,6 +86,36 @@ impl Pad {
         match self {
             Pad::Standard(pad) => pad.attached(),
             Pad::Raw(joystick) => joystick.attached(),
+        }
+    }
+
+    fn monitor(&self) -> Monitor {
+        match self {
+            Pad::Standard(pad) => {
+                let axis = |code| pad.axis(code) as f32 / 32767.0;
+                Monitor {
+                    right_x: axis(Axis::RightX),
+                    triggers: [axis(Axis::TriggerLeft), axis(Axis::TriggerRight)],
+                    held: BUTTONS
+                        .iter()
+                        .filter(|(_, code, _)| pad.button(*code))
+                        .map(|(name, _, _)| name.to_string())
+                        .collect(),
+                    generic: false,
+                }
+            }
+            Pad::Raw(joystick) => {
+                let mut held: Vec<String> = (0..joystick.num_buttons())
+                    .filter(|&i| joystick.button(i).unwrap_or(false))
+                    .map(|i| format!("Button {i}"))
+                    .collect();
+                if let Ok(hat) = joystick.hat(0)
+                    && hat != HatState::Centered
+                {
+                    held.push(format!("Hat {hat:?}"));
+                }
+                Monitor { held, generic: true, ..Monitor::default() }
+            }
         }
     }
 
@@ -180,7 +242,7 @@ pub fn run(
     let mut session: Option<Session> = None;
     let mut pad: Option<Pad> = None;
     let mut pad_name: Option<String> = None;
-    let (mut calibrating, mut waiting) = (false, false);
+    let (mut hold, mut waiting) = (false, false);
     let mut reading = 0;
     'running: loop {
         // all of them: a dragged slider sends faster than this loop turns
@@ -193,7 +255,7 @@ pub fn run(
                     session = Some(Session::new(&socket, &configs));
                 }
                 Ok(Message::Sticks(new)) => sticks = new,
-                Ok(Message::Calibrating(on)) => calibrating = on,
+                Ok(Message::Hold(on)) => hold = on,
                 Ok(Message::Quit) | Err(TryRecvError::Disconnected) => break 'running,
                 Err(TryRecvError::Empty) => break,
             }
@@ -246,17 +308,18 @@ pub fn run(
             raw,
             axes: [input.pan, input.tilt, input.zoom],
             reading,
+            monitor: pad.as_ref().map_or_else(Monitor::default, Pad::monitor),
             ..Status::default()
         };
-        // Sticks at full travel during calibration must not move a camera, nor just after it.
+        // Calibrating or testing must not move a camera or touch a preset, nor just after.
         let released = now.axes.iter().all(|axis| axis.abs() < sticks.deadzone)
             && input.focus.abs() <= 0.5
             && input.buttons.is_empty();
-        waiting = calibrating || (waiting && !released);
+        waiting = hold || (waiting && !released);
         if waiting {
             input = Input::default();
         }
-        now.waiting = waiting && !calibrating;
+        now.waiting = waiting && !hold;
         if let Some(session) = &mut session {
             session.app.deadzone = sticks.deadzone;
             session.app.tick(&input);

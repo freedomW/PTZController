@@ -22,6 +22,10 @@ are held still meanwhile. The dead zone is then set between 5 and 8 %, and you c
 with the slider. Calibration is stored per controller in
 `%APPDATA%\PTZController\controller.json`.
 
+**Test buttons** shows every button lighting up as you press it. Cameras are held while testing,
+so nothing is recalled or overwritten. The stick circles show the dead zone as a small square:
+a dot inside it does not move the camera. The right stick's left/right is not used.
+
 ## Another PC
 
 Copy `ptz-controller.exe` (from `target/release`) and run it. SDL is built in; the PC may need
