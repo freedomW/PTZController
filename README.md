@@ -5,16 +5,19 @@ Drive a Sony BRC-X1000 (VISCA over IP, UDP 52381) and a Canon CR-N700
 
 ## Setup
 
-1. Copy `config.example.json` to `config.json` and put the camera IP addresses in it (add more entries for more cameras).
-2. Canon: if the camera asks for a login, fill in `user` and `password` in `config.json`
-   (stored as plain text, so use a control-only account if you can).
-3. Sony: connect it by LAN on the same network as the PC.
-4. `cargo run --release` (allow it through Windows Firewall on first run).
+1. Run `ptz-controller.exe` (double-click it), or `cargo run --release`.
+2. In the window, enter each camera's name, protocol and IP address, then **Save and apply**.
+   Canon: add the user and password if the camera asks for a login.
+3. Allow it through Windows Firewall if asked, and connect the cameras by LAN.
+
+Settings are saved in `%APPDATA%\PTZController\config.json` (the password is plain text, so use
+a control-only account if you can). The window must stay open or minimized; closing it stops
+the camera and quits.
 
 ## Another PC
 
-Copy `target/release/ptz-controller.exe` and `config.json` into one folder and run the exe.
-SDL is built in; the PC may need the Microsoft Visual C++ Redistributable.
+Copy `ptz-controller.exe` (from `target/release`) and run it. SDL is built in; the PC may need
+the Microsoft Visual C++ Redistributable.
 
 ## Build and test
 
@@ -36,9 +39,10 @@ SDL is built in; the PC may need the Microsoft Visual C++ Redistributable.
 
 ## Unrecognised controllers
 
-The app says "generic mapping" and prints button numbers as you press them.
-Add overrides to `config.json`, for example `"joystick": {"zoom": 2, "next": 7}`.
-Focus triggers are not available in this mode.
+The window shows "generic mapping" and logs button numbers as you press them.
+Close the app, add overrides to the settings file, for example
+`"joystick": {"zoom": 2, "next": 7}`, and start it again. Focus triggers are not available
+in this mode.
 
 ## License
 

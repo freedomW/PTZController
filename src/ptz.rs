@@ -1,11 +1,24 @@
 //! Camera protocols and the controller-to-camera logic.
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+
+/// Recent messages, shown in the window (a release build has no console).
+pub static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+pub fn log(message: impl Into<String>) {
+    let message = message.into();
+    eprintln!("{message}");
+    let mut lines = LOG.lock().unwrap();
+    lines.push_back(message);
+    if lines.len() > 200 {
+        lines.pop_front();
+    }
+}
 
 pub const PORT: u16 = 52381;
 // shortcut: tilt capped at 0x14, a value all VISCA models take; raise if Sony tilt feels slow.
@@ -83,7 +96,7 @@ impl Visca {
         packet.extend(payload);
         self.seq = self.seq.wrapping_add(1);
         if let Err(error) = self.socket.send_to(&packet, self.addr) {
-            eprintln!("{}: send failed: {error}", self.name);
+            log(format!("{}: send failed: {error}", self.name));
         }
     }
 }
@@ -132,6 +145,7 @@ impl Camera for Visca {
 struct Pending {
     commands: Vec<Command>,
     busy: bool,
+    quit: bool,
 }
 
 #[derive(Default)]
@@ -189,15 +203,15 @@ impl Client {
     fn get(&mut self, path: &str) -> bool {
         match self.fetch(path) {
             Err(error) => {
-                eprintln!("{}: {error}", self.name);
+                log(format!("{}: {error}", self.name));
                 return false;
             }
             Ok(status) if !status.starts_with('0') => {
-                eprintln!("{} rejected {path}: {status}", self.name);
+                log(format!("{} rejected {path}: {status}", self.name));
             }
             Ok(_) if !self.answered => {
                 self.answered = true;
-                println!("{} is responding", self.name);
+                log(format!("{} is responding", self.name));
             }
             Ok(_) => {}
         }
@@ -212,8 +226,11 @@ impl Client {
                 queue.changed.notify_all();
                 let mut state = queue
                     .changed
-                    .wait_while(state, |state| state.commands.is_empty())
+                    .wait_while(state, |state| state.commands.is_empty() && !state.quit)
                     .unwrap();
+                if state.commands.is_empty() {
+                    return;
+                }
                 state.busy = true;
                 state.commands.remove(0)
             };
@@ -252,6 +269,13 @@ impl Xc {
         let stop = camera.stopped()[0].clone();
         camera.send(&stop); // harmless, and shows at start-up whether the camera answers
         camera
+    }
+}
+
+impl Drop for Xc {
+    fn drop(&mut self) {
+        self.queue.state.lock().unwrap().quit = true;
+        self.queue.changed.notify_all();
     }
 }
 
@@ -356,6 +380,11 @@ impl App {
         App { cameras, index: 0, level: 2, held: HashSet::new(), sent, repeat: [false; 3] }
     }
 
+    /// Current speed level and the number of levels.
+    pub fn level(&self) -> (usize, usize) {
+        (self.level + 1, SPEEDS.len())
+    }
+
     pub fn camera(&mut self) -> &mut Box<dyn Camera> {
         &mut self.cameras[self.index]
     }
@@ -379,7 +408,7 @@ impl App {
             self.stop();
             self.index = (self.index + if forward { 1 } else { count - 1 }) % count;
             self.sent = self.camera().stopped();
-            println!("Controlling {}", self.camera().name());
+            log(format!("Controlling {}", self.camera().name()));
         }
         let faster = pressed.contains("faster");
         if faster != pressed.contains("slower") {
@@ -388,7 +417,7 @@ impl App {
             } else {
                 self.level.saturating_sub(1)
             };
-            println!("Speed {}/{}", self.level + 1, SPEEDS.len());
+            log(format!("Speed {}/{}", self.level + 1, SPEEDS.len()));
         }
         let save = self.held.contains("save");
         for (number, button) in ["a", "b", "x", "y"].into_iter().enumerate() {
@@ -397,7 +426,7 @@ impl App {
                 let preset = camera.preset(save, number as u8);
                 camera.send(&preset);
                 let action = if save { "save" } else { "recall" };
-                println!("{}: {action} preset {}", camera.name(), number + 1);
+                log(format!("{}: {action} preset {}", camera.name(), number + 1));
             }
         }
         if pressed.contains("home") {
