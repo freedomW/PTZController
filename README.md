@@ -10,6 +10,12 @@ Drive a Sony BRC-X1000 (VISCA over IP, UDP 52381) and a Canon CR-N700
    Canon: add the user and password if the camera asks for a login.
 3. Allow it through Windows Firewall if asked, and connect the cameras by LAN.
 
+**Find cameras** searches this PC's networks (addresses ending .1 to .254) and lists each camera's
+name and model; **Add** puts one in the table. It sends no password. Canon cameras are asked over
+their web port 80, so a Canon on another port must be typed in. Sony names come from UDP port
+52380, so close Sony's IP setup tool first. A camera set to a different address range will not be
+found.
+
 Settings are saved in `%APPDATA%\PTZController\config.json` (the password is plain text, so use
 a control-only account if you can). The window must stay open or minimized; closing it stops
 the camera and quits.

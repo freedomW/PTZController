@@ -1,7 +1,7 @@
 //! Reads the game controller and drives the cameras, on its own thread so the window can never
 //! stall it.
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::calibrate::{self, Settings};
 use crate::config::CameraConfig;
+use crate::find;
 use crate::ptz::{App, Camera, Input, PORT, Visca, Xc, log};
 
 pub enum Message {
@@ -20,6 +21,8 @@ pub enum Message {
     Sticks(Settings),
     /// While true (calibrating or testing buttons) the cameras are held still.
     Hold(bool),
+    /// Ask these addresses whether they are VISCA cameras.
+    Find(Vec<Ipv4Addr>),
     Quit,
 }
 
@@ -165,10 +168,19 @@ fn read_raw(joystick: &Joystick, mapping: &Value) -> Input {
     Input { pan, tilt: -tilt, zoom: -zoom, focus: 0.0, buttons }
 }
 
-fn drain_replies(socket: &UdpSocket, visca: &[(IpAddr, String)], seen: &mut HashSet<IpAddr>) {
+pub fn drain_replies(socket: &UdpSocket, visca: &[(IpAddr, String)], seen: &mut HashSet<IpAddr>) {
     let mut data = [0u8; 64];
-    // any error (nothing waiting, or Windows reporting an unreachable camera) ends the drain
-    while let Ok((length, from)) = socket.recv_from(&mut data) {
+    // Windows reports each unreachable address as a receive error, with real replies queued
+    // behind it, so only "nothing waiting" ends the drain. Capped so the sticks are never starved.
+    for _ in 0..2000 {
+        let (length, from) = match socket.recv_from(&mut data) {
+            Ok(datagram) => datagram,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => continue,
+        };
+        if let IpAddr::V4(ip) = from.ip() {
+            find::heard(ip, &data[..length]);
+        }
         let Some((ip, name)) = visca.iter().find(|(ip, _)| *ip == from.ip()) else {
             continue;
         };
@@ -226,7 +238,7 @@ pub fn run(
 ) -> Result<(), String> {
     let socket = UdpSocket::bind(("0.0.0.0", PORT))
         .or_else(|_| {
-            log(format!("Port {PORT} is busy (another PTZ program?); using a random port"));
+            log(format!("Port {PORT} is busy (another PTZ program?); using a random port, so a search may miss Sony cameras"));
             UdpSocket::bind(("0.0.0.0", 0))
         })
         .map_err(|error| error.to_string())?;
@@ -234,6 +246,9 @@ pub fn run(
     let socket = Arc::new(socket);
 
     sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1"); // keep working unfocused
+    // SDL has no window of its own here, so without its own thread nothing collects Windows'
+    // controller messages: sticks, D-pad and most buttons read as untouched.
+    sdl2::hint::set("SDL_JOYSTICK_THREAD", "1");
     let sdl = sdl2::init()?;
     let joysticks = sdl.joystick()?;
     let controllers = sdl.game_controller()?;
@@ -256,6 +271,7 @@ pub fn run(
                 }
                 Ok(Message::Sticks(new)) => sticks = new,
                 Ok(Message::Hold(on)) => hold = on,
+                Ok(Message::Find(hosts)) => find::ask(&socket, &hosts, PORT),
                 Ok(Message::Quit) | Err(TryRecvError::Disconnected) => break 'running,
                 Err(TryRecvError::Empty) => break,
             }
@@ -323,9 +339,13 @@ pub fn run(
         if let Some(session) = &mut session {
             session.app.deadzone = sticks.deadzone;
             session.app.tick(&input);
-            drain_replies(&socket, &session.visca, &mut session.seen);
             now.camera = Some(session.app.camera().name().to_string());
             now.level = session.app.level();
+        }
+        // also with no cameras saved yet: that is when a search is most useful
+        match &mut session {
+            Some(session) => drain_replies(&socket, &session.visca, &mut session.seen),
+            None => drain_replies(&socket, &[], &mut HashSet::new()),
         }
         *status.lock().unwrap() = now;
         std::thread::sleep(Duration::from_millis(50)); // 20 Hz: faster floods the camera

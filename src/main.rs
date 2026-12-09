@@ -4,10 +4,11 @@
 mod calibrate;
 mod config;
 mod control;
+mod find;
 mod ptz;
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use serde_json::Value;
 use calibrate::{AXES, DEADZONE_MAX, DEADZONE_MIN, Settings, Wizard};
 use config::Form;
 use control::{BUTTONS, Message, Status};
+use find::Found;
 use ptz::{LOG, log};
 
 struct Window {
@@ -34,6 +36,10 @@ struct Window {
     wizard: Option<(String, Wizard)>,
     last_reading: u64,
     testing: bool,
+    /// Set while a camera search is running.
+    search: Option<Receiver<Vec<Found>>>,
+    found: Vec<Found>,
+    search_notice: String,
 }
 
 impl Window {
@@ -82,6 +88,86 @@ impl Window {
         });
         if let Some(row) = remove {
             self.forms.remove(row);
+        }
+    }
+
+    fn start_search(&mut self) {
+        let hosts = find::local_hosts();
+        self.found.clear();
+        if hosts.is_empty() {
+            self.search_notice = "No network connection to search".into();
+            return;
+        }
+        let ranges: Vec<String> = hosts
+            .iter()
+            .map(|ip| {
+                let [a, b, c, _] = ip.octets();
+                format!("{a}.{b}.{c}.x")
+            })
+            .fold(Vec::new(), |mut ranges, range| {
+                if ranges.last() != Some(&range) {
+                    ranges.push(range);
+                }
+                ranges
+            });
+        self.search_notice = format!("Searching {} ...", ranges.join(", "));
+        let (sender, receiver) = channel();
+        let controller = self.controller.clone();
+        let setup = find::setup_socket();
+        if setup.is_none() {
+            let port = find::SETUP_PORT;
+            log(format!("Port {port} is busy (Sony setup tool open?): Sony names not read"));
+        }
+        let targets = find::broadcasts(&hosts);
+        std::thread::spawn(move || {
+            sender.send(find::search(&controller, hosts, 80, setup, &targets))
+        });
+        self.search = Some(receiver);
+    }
+
+    fn found_cameras(&mut self, ui: &mut egui::Ui) {
+        if let Some(search) = &self.search {
+            match search.try_recv() {
+                Ok(found) => {
+                    self.search_notice = match found.len() {
+                        0 => "No cameras answered. Check they are on and on this network.".into(),
+                        count => format!("{count} found"),
+                    };
+                    self.found = found;
+                    self.search = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.search_notice = "The search failed".into();
+                    self.search = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if !self.search_notice.is_empty() {
+            ui.label(&self.search_notice);
+        }
+        let mut add = None;
+        for camera in &self.found {
+            let ip = camera.ip.to_string();
+            let listed = self.forms.iter().any(|form| form.ip.trim() == ip);
+            ui.horizontal(|ui| {
+                let label = if listed { "In list" } else { "Add" };
+                if ui.add_enabled(!listed, egui::Button::new(label)).clicked() {
+                    add = Some((camera.name.clone(), camera.xc, ip.clone()));
+                }
+                ui.monospace(&ip);
+                if !camera.name.is_empty() {
+                    ui.strong(&camera.name);
+                }
+                ui.label(&camera.note);
+            });
+        }
+        if let Some((mut name, xc, ip)) = add {
+            if name.is_empty() {
+                name = format!("Camera {}", self.forms.len() + 1);
+            }
+            self.forms.push(Form { name, xc, ip, ..Form::default() });
+            self.notice = "Added. Enter any login, remove unused rows, then Save and apply".into();
         }
     }
 
@@ -290,11 +376,16 @@ impl Window {
                             ..Form::default()
                         });
                     }
+                    let idle = self.search.is_none();
+                    if ui.add_enabled(idle, egui::Button::new("Find cameras")).clicked() {
+                        self.start_search();
+                    }
                     if ui.button("Save and apply").clicked() {
                         self.save();
                     }
                     ui.label(&self.notice);
                 });
+                self.found_cameras(ui);
                 ui.small(format!("Settings file: {}", self.path.display()));
                 ui.separator();
                 self.stick_panel(ui, &status);
@@ -434,6 +525,9 @@ fn main() {
         wizard: None,
         last_reading: 0,
         testing: false,
+        search: None,
+        found: Vec::new(),
+        search_notice: String::new(),
     };
     if usable {
         let _ = sender.send(Message::Apply(cameras)); // never drive the example addresses
